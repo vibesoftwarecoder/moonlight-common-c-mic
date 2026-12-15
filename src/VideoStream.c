@@ -1,9 +1,6 @@
 #include "Limelight-internal.h"
 
-#define FIRST_FRAME_MAX 1500
 #define FIRST_FRAME_TIMEOUT_SEC 10
-
-#define FIRST_FRAME_PORT 47996
 
 // Everything one video stream owns: its socket, queue, threads and receive state. A connection has one
 // per video stream. Stream 0 takes its settings from the connection-wide globals (the same ones it always
@@ -14,7 +11,6 @@ typedef struct _VIDEO_STREAM {
     RTP_VIDEO_QUEUE rtpQueue;
 
     SOCKET rtpSocket;
-    SOCKET firstFrameSocket;
 
     PPLT_CRYPTO_CONTEXT decryptionCtx;
 
@@ -70,7 +66,6 @@ void initializeVideoStreamInstance(int streamIndex) {
 
     s->index = streamIndex;
     s->rtpSocket = INVALID_SOCKET;
-    s->firstFrameSocket = INVALID_SOCKET;
 
     initializeVideoDepacketizer(getVideoDepacketizer(streamIndex), streamIndex, StreamConfig.packetSize);
     RtpvInitializeQueue(&s->rtpQueue, getVideoDepacketizer(streamIndex), streamIndex);
@@ -222,6 +217,8 @@ static void VideoReceiveThreadProc(void* context) {
             continue;
         }
 
+        atomic_fetch_add_explicit(&s->rtpQueue.stats.byteCountReceived, err, memory_order_relaxed);
+
         if (!atomic_exchange_explicit(&s->receivedDataFromPeer, true, memory_order_relaxed)) {
             Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
 
@@ -328,17 +325,6 @@ static void VideoDecoderThreadProc(void* context) {
     }
 }
 
-// Read the first frame of the video stream
-int readFirstFrame(void) {
-    // All that matters is that we close this socket.
-    // This starts the flow of video on Gen 3 servers.
-
-    closeSocket(videoStreams[0].firstFrameSocket);
-    videoStreams[0].firstFrameSocket = INVALID_SOCKET;
-
-    return 0;
-}
-
 // True when decode units must be pulled by this code (the renderer does not submit them itself)
 static bool needsDecoderThread(PVIDEO_STREAM s) {
     return (s->callbacks->capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0;
@@ -363,20 +349,12 @@ void stopVideoStreamInstance(int streamIndex) {
         PltInterruptThread(&s->decoderThread);
     }
 
-    if (s->firstFrameSocket != INVALID_SOCKET) {
-        shutdownTcpSocket(s->firstFrameSocket);
-    }
-
     PltJoinThread(&s->udpPingThread);
     PltJoinThread(&s->receiveThread);
     if (needsDecoderThread(s)) {
         PltJoinThread(&s->decoderThread);
     }
 
-    if (s->firstFrameSocket != INVALID_SOCKET) {
-        closeSocket(s->firstFrameSocket);
-        s->firstFrameSocket = INVALID_SOCKET;
-    }
     if (s->rtpSocket != INVALID_SOCKET) {
         closeSocket(s->rtpSocket);
         s->rtpSocket = INVALID_SOCKET;
@@ -405,8 +383,6 @@ int startVideoStreamInstance(int streamIndex, void* rendererContext, int drFlags
     }
 
     LC_ASSERT(s->callbacks != NULL && s->pingPayload != NULL);
-
-    s->firstFrameSocket = INVALID_SOCKET;
 
     // This must be called before the decoder thread starts submitting
     // decode units
@@ -446,27 +422,6 @@ int startVideoStreamInstance(int streamIndex, void* rendererContext, int drFlags
         }
     }
 
-    if (streamIndex == 0 && AppVersionQuad[0] == 3) {
-        // Connect this socket to open port 47998 for our ping thread
-        s->firstFrameSocket = connectTcpSocket(&RemoteAddr, AddrLen,
-                                               FIRST_FRAME_PORT, FIRST_FRAME_TIMEOUT_SEC);
-        if (s->firstFrameSocket == INVALID_SOCKET) {
-            s->callbacks->stop();
-            stopVideoDepacketizer(getVideoDepacketizer(streamIndex));
-            PltInterruptThread(&s->receiveThread);
-            if (needsDecoderThread(s)) {
-                PltInterruptThread(&s->decoderThread);
-            }
-            PltJoinThread(&s->receiveThread);
-            if (needsDecoderThread(s)) {
-                PltJoinThread(&s->decoderThread);
-            }
-            closeSocket(s->rtpSocket);
-            s->callbacks->cleanup();
-            return LastSocketError();
-        }
-    }
-
     // Start pinging before reading the first frame so GFE knows where
     // to send UDP data
     err = PltCreateThread("VideoPing", VideoPingThreadProc, s, &s->udpPingThread);
@@ -482,21 +437,8 @@ int startVideoStreamInstance(int streamIndex, void* rendererContext, int drFlags
             PltJoinThread(&s->decoderThread);
         }
         closeSocket(s->rtpSocket);
-        if (s->firstFrameSocket != INVALID_SOCKET) {
-            closeSocket(s->firstFrameSocket);
-            s->firstFrameSocket = INVALID_SOCKET;
-        }
         s->callbacks->cleanup();
         return err;
-    }
-
-    if (streamIndex == 0 && AppVersionQuad[0] == 3) {
-        // Read the first frame to start the flow of video
-        err = readFirstFrame();
-        if (err != 0) {
-            stopVideoStreamInstance(streamIndex);
-            return err;
-        }
     }
 
     return 0;
